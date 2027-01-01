@@ -14,10 +14,11 @@
 #include <algorithm>
 #include <vector>
 
+#include "games.h"
 #include "gfa.h"
 #include "schedule.h"
 
-#define VERSION "2.0.0"
+#define VERSION "2.1.0"
 #define PIN_LEDS 16
 #define PIN_RELAY 2
 #define PIN_BUTTON 4
@@ -143,10 +144,13 @@ static std::vector<Item> queue;
 static size_t queuePos = 0;
 static uint16_t frameNo = 0, loopsDone = 0;
 static uint32_t nextAt = 0, itemStart = 0;
-enum Live { LIVE_OFF, LIVE_FRAME, LIVE_DRAFT };
+enum Live { LIVE_OFF, LIVE_FRAME, LIVE_DRAFT, LIVE_GAME };
 static Live live = LIVE_OFF;
 static uint32_t liveSeen = 0;
 static uint8_t rgbFrame[768];
+static Arcade *arcade = nullptr;
+static String arcadeName;
+static int arcadeBest = 0;
 
 static void pushLeds() {
   for (int y = 0; y < 16; y++)
@@ -226,6 +230,8 @@ static void refreshQueue() {
 static void endLive() {
   if (live == LIVE_OFF) return;
   live = LIVE_OFF;
+  delete arcade;
+  arcade = nullptr;
   draft.close();
   frameNo = 0;
   nextAt = itemStart = millis();
@@ -259,7 +265,15 @@ static void setBrightness(int v) {
 static void playerTick() {
   uint32_t now = millis();
   if (live != LIVE_OFF && now - liveSeen > 45000) endLive();
-  if (!power || live == LIVE_FRAME || (int32_t)(now - nextAt) < 0) return;
+  if (power && live == LIVE_GAME && (int32_t)(now - nextAt) >= 0) {
+    bool was = arcade->over;
+    Canvas c{rgbFrame};
+    arcade->frame(c, now);
+    pushLeds();
+    nextAt = now + 33;
+    if (arcade->over && !was && arcade->score > arcadeBest) prefs.putInt(("hi_" + arcadeName).c_str(), arcadeBest = arcade->score);
+  }
+  if (!power || live == LIVE_GAME || live == LIVE_FRAME || (int32_t)(now - nextAt) < 0) return;
   Source &s = live == LIVE_DRAFT ? draft : cur;
   if (!s.ok) { nextAt = now + 500; return; }
 
@@ -442,10 +456,14 @@ static bool trusted(httpd_req_t *r) {
   return false;
 }
 
-static String queryId(httpd_req_t *r) {
+static String query(httpd_req_t *r, const char *key) {
   char q[64], v[16];
-  if (httpd_req_get_url_query_str(r, q, sizeof q) != ESP_OK || httpd_query_key_value(q, "id", v, sizeof v) != ESP_OK) return "";
-  String s = v;
+  if (httpd_req_get_url_query_str(r, q, sizeof q) != ESP_OK || httpd_query_key_value(q, key, v, sizeof v) != ESP_OK) return "";
+  return v;
+}
+
+static String queryId(httpd_req_t *r) {
+  String s = query(r, "id");
   s.toLowerCase();
   return validId(s) ? s : String();
 }
@@ -509,6 +527,7 @@ static esp_err_t getState(httpd_req_t *r) {
     d["active"] = active;
     d["solo"] = solo;
     d["live"] = live != LIVE_OFF;
+    if (live == LIVE_GAME) d["game"] = arcadeName;
     d["rev"] = rev;
     time_t t = time(nullptr);
     d["timeOk"] = t > 1700000000;
@@ -681,6 +700,7 @@ static esp_err_t postLive(httpd_req_t *r) {
     liveSeen = millis();
     return sendOk(r);
   }
+  { Lock l; if (live == LIVE_GAME) endLive(); }
   if (r->content_len > 768) { Lock l; draft.close(); if (live == LIVE_DRAFT) live = LIVE_FRAME; }
   uint8_t *b = readBody(r, 120000);
   if (!b) return fail(r, "413 Payload Too Large", "Too long to preview. Save it to play it.");
@@ -711,6 +731,42 @@ static esp_err_t deleteLive(httpd_req_t *r) {
   Lock l;
   endLive();
   return sendOk(r);
+}
+
+static esp_err_t getGame(httpd_req_t *r) {
+  JsonDocument d;
+  {
+    Lock l;
+    if (live == LIVE_GAME) {
+      liveSeen = millis();
+      d["game"] = arcadeName;
+      d["score"] = arcade->score;
+      d["best"] = arcadeBest;
+      d["over"] = arcade->over;
+    } else d["game"] = nullptr;
+  }
+  return sendJson(r, d);
+}
+
+static esp_err_t postGame(httpd_req_t *r) {
+  if (!trusted(r)) return ESP_FAIL;
+  String start = query(r, "start"), key = query(r, "k");
+  {
+    Lock l;
+    if (start.length()) {
+      gameSeed = esp_random() | 1;
+      Arcade *g = newArcade(start.c_str());
+      if (!g) return fail(r, "404 Not Found", "No such game");
+      endLive();
+      setPower(true);
+      arcade = g;
+      arcadeName = start;
+      arcadeBest = prefs.getInt(("hi_" + start).c_str(), 0);
+      live = LIVE_GAME;
+      nextAt = millis();
+    } else if (key.length() && live == LIVE_GAME) arcade->key(query(r, "p") == "1", key[0], query(r, "d") != "0");
+  }
+  return getGame(r);
 }
 
 static esp_err_t getScan(httpd_req_t *r) {
@@ -793,6 +849,9 @@ static void startHttp() {
       {"/api/config", HTTP_POST, postConfig, nullptr},
       {"/api/live", HTTP_POST, postLive, nullptr},
       {"/api/live", HTTP_DELETE, deleteLive, nullptr},
+      {"/api/game", HTTP_GET, getGame, nullptr},
+      {"/api/game", HTTP_POST, postGame, nullptr},
+      {"/api/game", HTTP_DELETE, deleteLive, nullptr},
       {"/api/scan", HTTP_GET, getScan, nullptr},
       {"/api/wifi", HTTP_POST, postWifi, nullptr},
       {"/api/update", HTTP_POST, postUpdate, nullptr},

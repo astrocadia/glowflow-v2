@@ -115,7 +115,7 @@ async function refresh() {
     config = await getJson("config");
   }
   drawHeader();
-  if ((changed && tab !== "draw") || (moved && tab === "library")) render();
+  if ((changed && tab !== "draw" && tab !== "games") || (moved && tab === "library")) render();
   markPlaying();
 }
 const markPlaying = () => document.querySelectorAll(".card").forEach((c) => c.classList.toggle("playing", c.dataset.id === state.playing));
@@ -125,7 +125,7 @@ function drawHeader() {
   $("power").setAttribute("aria-pressed", s.power);
   $("power").textContent = s.power ? "Lights on" : "Lights off";
   if (document.activeElement !== $("bri")) $("bri").value = s.bri;
-  $("status").textContent = !s.power ? "Lights are off" : s.live ? "Showing your drawing" : s.playing
+  $("status").textContent = !s.power ? "Lights are off" : s.game ? `Playing ${GAMES[s.game][0]}` : s.live ? "Showing your drawing" : s.playing
     ? `${animName(s.playing)} · ${s.solo ? "playing on repeat" : playlistName(s.active)}` : "Nothing to play yet";
 }
 let nowId = null;
@@ -134,7 +134,7 @@ movies.set($("now"), () => {
   if (nowId !== state.playing) { nowId = state.playing; loadAnim(nowId).catch(() => {}); }
   return cache.get(nowId);
 });
-const command = safe(async (body) => { state = { ...state, ...(await (await api("POST", "state", body)).json()) }; drawHeader(); if (tab === "library") render(); });
+const command = safe(async (body) => { delete state.game; state = { ...state, ...(await (await api("POST", "state", body)).json()) }; drawHeader(); if (tab === "library") render(); });
 $("power").onclick = () => command({ power: !state?.power });
 let briTimer;
 $("bri").oninput = () => { clearTimeout(briTimer); briTimer = setTimeout(() => command({ bri: +$("bri").value }), 80); };
@@ -409,6 +409,68 @@ function viewSchedule() {
   ];
 }
 
+// ---- games: the lights run them, this page is the controller
+const GAMES = {
+  snake: ["Snake", "Eat the red dot. The edges wrap around.", { L: "←", U: "↑", D: "↓", R: "→" }],
+  blocks: ["Blocks", "Fill rows to clear them. Hold ↓ to fall faster.", { L: "←", A: "Turn", D: "↓", R: "→", B: "Drop" }],
+  breakout: ["Breakout", "Clear the bricks. You have three balls.", { L: "←", A: "Launch", R: "→" }],
+  pong: ["Pong", "First to 5. A friend can open this page and take Player 2.", { U: "↑", D: "↓" }],
+};
+let game = null, player = 0, keyChain = Promise.resolve();
+const downKeys = new Set();
+function press(k, down) {
+  if (!game?.game || !(k in GAMES[game.game][2]) || down === downKeys.has(k)) return;
+  down ? downKeys.add(k) : downKeys.delete(k);
+  // In order, or a release could overtake its press.
+  keyChain = keyChain.then(() => api("POST", `game?k=${k}&d=${+down}&p=${player}`)).catch((e) => toast(e.message));
+}
+const releaseAll = () => [...downKeys].forEach((k) => press(k, false));
+addEventListener("blur", releaseAll);
+addEventListener("keydown", (e) => keyPress(e, true));
+addEventListener("keyup", (e) => keyPress(e, false));
+function keyPress(e, down) {
+  if (tab !== "games" || !game?.game || e.metaKey || e.ctrlKey || e.target.matches?.("input,select")) return;
+  const pad = GAMES[game.game][2], arrows = { ArrowLeft: "L", ArrowRight: "R", ArrowUp: "U", ArrowDown: "D", " ": "B", Enter: "A" };
+  let k = arrows[e.key];
+  if (k === "U" && !("U" in pad)) k = "A";
+  if (k === "B" && !("B" in pad)) k = "A";
+  if (!k) return;
+  e.preventDefault();
+  if (!e.repeat) press(k, down);
+}
+const startGame = (id) => safe(async () => { downKeys.clear(); game = await (await api("POST", "game?start=" + id)).json(); render(); })();
+function scoreText() { return !game?.game ? "" : `Score ${game.score}` + (game.best ? ` · Best ${Math.max(game.best, game.score)}` : "") + (game.over ? " · Game over" : ""); }
+async function pollGame() {
+  if (tab === "games" && !document.hidden) {
+    try {
+      const was = game;
+      game = await getJson("game");
+      if (was?.game !== game.game || was?.over !== game.over) { if (game.over) releaseAll(); render(); }
+      else if ($("score")) $("score").textContent = scoreText();
+    } catch { /* the header already reports connection trouble */ }
+  }
+  setTimeout(pollGame, 1000);
+}
+function viewGames() {
+  const on = game?.game, pad = on && GAMES[on][2];
+  return [
+    h("div", { class: "row head" }, h("div", { class: "row" }, Object.entries(GAMES).map(([id, [name]]) => btn(name, () => startGame(id), { className: id === on ? "on" : "" }))),
+      on && h("div", { class: "row" }, game.over && btn("Play again", () => startGame(on), { className: "main" }),
+        btn("Quit", safe(async () => { await api("DELETE", "game"); game = null; render(); })))),
+    !on ? h("p", { class: "dim" }, "Pick a game. It plays on the lights and this screen becomes the controller.") : [
+      h("p", { class: "dim" }, GAMES[on][1]), h("p", { id: "score" }, scoreText()),
+      on === "pong" && h("div", { class: "row", style: "margin-top:10px" }, ["Player 1, orange", "Player 2, blue"].map((n, i) => btn(n, () => { releaseAll(); player = i; render(); }, { className: player === i ? "on" : "", "aria-pressed": player === i }))),
+      h("div", { class: "pad pad-" + on }, Object.entries(pad).map(([k, label]) => {
+        const b = btn(label, null, { "aria-label": { L: "Left", R: "Right", U: "Up", D: "Down" }[k] ?? label, class: "key-" + k });
+        b.onpointerdown = (e) => { e.preventDefault(); b.setPointerCapture(e.pointerId); press(k, true); };
+        b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => press(k, false);
+        b.oncontextmenu = (e) => e.preventDefault();
+        return b;
+      })),
+    ],
+  ];
+}
+
 // ---- settings
 const ZONES = [["EST5EDT,M3.2.0,M11.1.0", "Eastern"], ["CST6CDT,M3.2.0,M11.1.0", "Central"], ["MST7MDT,M3.2.0,M11.1.0", "Mountain"], ["MST7", "Arizona"], ["PST8PDT,M3.2.0,M11.1.0", "Pacific"],
   ["AKST9AKDT,M3.2.0,M11.1.0", "Alaska"], ["HST10", "Hawaii"], ["UTC0", "UTC"], ["GMT0BST,M3.5.0/1,M10.5.0", "UK"], ["CET-1CEST,M3.5.0,M10.5.0/3", "Central Europe"]];
@@ -449,8 +511,8 @@ function viewSettings() {
 }
 
 // ---- shell
-const VIEWS = { library: ["Library", viewLibrary], draw: ["Draw", viewDraw], playlists: ["Playlists", viewPlaylists], schedule: ["Schedule", viewSchedule], settings: ["Settings", viewSettings] };
-function go(t) { if (tab === "draw" && t !== "draw") { stopLive(); playing = false; } tab = t; render(); }
+const VIEWS = { library: ["Library", viewLibrary], draw: ["Draw", viewDraw], playlists: ["Playlists", viewPlaylists], schedule: ["Schedule", viewSchedule], games: ["Games", viewGames], settings: ["Settings", viewSettings] };
+function go(t) { releaseAll(); if (t !== "games") player = 0; if (tab === "draw" && t !== "draw") { stopLive(); playing = false; } tab = t; render(); }
 function render() {
   $("tabs").replaceChildren(...Object.entries(VIEWS).map(([k, [n]]) => h("button", { type: "button", "aria-current": k === tab ? "page" : "false", onClick: () => go(k) }, n)));
   if (state) $("main").replaceChildren(...VIEWS[tab][1]().flat().filter(Boolean));
@@ -469,3 +531,4 @@ async function poll() {
 }
 render();
 poll();
+pollGame();

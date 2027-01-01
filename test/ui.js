@@ -35,6 +35,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await click("Settings", "nav"); await shot("settings"); assert.equal((await p.$$("main input[type=range]")).length, 4);
   await p.setViewport({ width: 390, height: 800, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
   for (const t of ["Library", "Draw", "Playlists"]) { await click(t, "nav"); await sleep(400); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), t + " overflows"); await shot("m-" + t); }
+  for (const wide of [false, true]) {
+    await p.setViewport(wide ? { width: 1100, height: 1000 } : { width: 390, height: 800, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+    await click("Games", "nav"); await click("Blocks"); await sleep(600);
+    const key = async (k, ms = 80) => { await p.keyboard.down(k); await sleep(ms); await p.keyboard.up(k); await sleep(80); };
+    await key("ArrowLeft"); await key("ArrowUp"); await key(" ");
+    const b = await (await p.$(".key-R")).boundingBox(); await p.mouse.move(b.x + 20, b.y + 20); await p.mouse.down(); await sleep(400); await p.mouse.up();
+    await shot((wide ? "" : "m-") + "games"); assert.match(await p.$eval("#status", (e) => e.textContent), /Blocks|·|playing/i);
+    await click("Snake"); await click("Pong"); assert.ok(await p.$(".key-U")); await click("Quit"); await sleep(300);
+    assert.equal((await (await fetch(`http://${host}/api/game`)).json()).game, null);
+  }
   const c = await (await fetch(`http://${host}/api/config`)).json(); assert.equal(c.schedule.length, 0); assert.deepEqual(errors, []);
   await p.goto("http://glowflow.local/"); await p.waitForSelector(".card"); console.log("glowflow.local opens", p.url());
   console.log("UI ok; page errors:", errors); await br.close();

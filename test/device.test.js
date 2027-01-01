@@ -67,3 +67,14 @@ test("deleting the playing animation is safe, no leak", async () => {
   await json("POST", "state", { power: true, play: A }); await json("DELETE", "anim?id=" + A);
   const s = await json("GET", "state"); assert.notEqual(s.playing, A); console.log("heap", s0.heap, "->", s.heap); assert.ok(s.heap > s0.heap - 15000);
 });
+test("games run, take keys and end cleanly", async () => {
+  assert.equal((await raw("POST", "game?start=nope")).status, 404);
+  for (const g of ["snake", "blocks", "breakout", "pong"]) { const s = await json("POST", "game?start=" + g); assert.equal(s.game, g); assert.equal(s.over, false); }
+  await json("POST", "game?start=blocks");
+  const t0 = Date.now(); for (let i = 0; i < 30; i++) await json("POST", `game?k=${"LR"[i % 2]}&d=${+(i % 4 < 2)}`);
+  const ms = (Date.now() - t0) / 30; console.log("key ms", ms); assert.ok(ms < 80);
+  let s; for (let i = 0; i < 40 && !(s = await json("POST", "game?k=B&d=1")).over; i++) await sleep(60);
+  assert.ok(s.over, "stacking to the top ends the game");
+  await json("DELETE", "game"); assert.equal((await json("GET", "game")).game, null);
+  assert.ok(!(await json("GET", "state")).live);
+});
