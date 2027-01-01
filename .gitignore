@@ -1,0 +1,7 @@
+backup/
+legacy/
+.venv/
+.pio/
+firmware/web/dist/
+.DS_Store
+test/tmp/
