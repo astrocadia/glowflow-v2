@@ -37,6 +37,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (const t of ["Library", "Draw", "Playlists"]) { await click(t, "nav"); await sleep(400); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), t + " overflows"); await shot("m-" + t); }
   for (const wide of [false, true]) {
     await p.setViewport(wide ? { width: 1100, height: 1000 } : { width: 390, height: 800, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+    await click("Screens", "nav"); await sleep(3500); await shot((wide ? "" : "m-") + "screens");
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Screens overflows");
     await click("Games", "nav"); await click("Blocks"); await sleep(600);
     const key = async (k, ms = 80) => { await p.keyboard.down(k); await sleep(ms); await p.keyboard.up(k); await sleep(80); };
     await key("ArrowLeft"); await key("ArrowUp"); await key(" ");

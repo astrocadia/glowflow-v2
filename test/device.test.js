@@ -67,6 +67,27 @@ test("deleting the playing animation is safe, no leak", async () => {
   await json("POST", "state", { power: true, play: A }); await json("DELETE", "anim?id=" + A);
   const s = await json("GET", "state"); assert.notEqual(s.playing, A); console.log("heap", s0.heap, "->", s.heap); assert.ok(s.heap > s0.heap - 15000);
 });
+test("live screens render and play", async () => {
+  for (const id of ["clock", "verse"]) { const r = await raw("GET", "widget?id=" + id); assert.equal((await r.arrayBuffer()).byteLength, 768); }
+  assert.equal((await raw("GET", "widget?id=nope")).status, 404);
+  await json("POST", "config", { ...c0, playlists: [{ id: "p2", name: "W", shuffle: false, items: [{ a: "@clock", secs: true, n: 1 }, { a: "@verse", secs: true, n: 1 }, { a: B, secs: true, n: 1 }] }] });
+  await json("POST", "state", { power: true, active: "p2" });
+  const seen = new Set(); for (let i = 0; i < 35; i++) { seen.add((await json("GET", "state")).playing); await sleep(100); }
+  assert.deepEqual([...seen].sort(), ["@clock", "@verse", B].sort());
+});
+test("whole frames reach the panel", async () => {
+  await json("POST", "state", { power: true }); await sleep(500);
+  for (let i = 0; i < 5; i++) { const us = (await json("GET", "state")).frameUs; assert.ok(us > 7000, "frame cut short: " + us + " us"); await sleep(200); }
+});
+test("cycle plays every playlist with screens between, honours skips", async () => {
+  await json("POST", "anim?id=" + A, GF.encode(mk("T1", 5))); await json("POST", "anim?id=" + B, GF.encode(mk("T2", 9)));
+  const pls = [{ id: "p1", name: "One", shuffle: false, items: [{ a: A, secs: true, n: 9 }] }, { id: "p2", name: "Two", shuffle: false, items: [{ a: B, secs: true, n: 9 }] }];
+  const walk = async (n) => { const out = []; let s = await json("POST", "state", { active: "cycle" }); for (let i = 0; i < n; i++) { out.push(s.playing); s = await json("POST", "state", { step: 1 }); } return out; };
+  await json("POST", "config", { ...c0, playlists: pls, cycle: undefined });
+  assert.deepEqual(await walk(7), [A, "@clock", "@verse", B, "@clock", "@verse", A]);
+  await json("POST", "config", { ...c0, playlists: pls, cycle: { skip: ["p2", "@clock"] } });
+  assert.deepEqual(await walk(3), [A, "@verse", A]);
+});
 test("games run, take keys and end cleanly", async () => {
   assert.equal((await raw("POST", "game?start=nope")).status, 404);
   for (const g of ["snake", "blocks", "breakout", "pong"]) { const s = await json("POST", "game?start=" + g); assert.equal(s.game, g); assert.equal(s.over, false); }

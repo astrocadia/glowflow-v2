@@ -17,8 +17,9 @@
 #include "games.h"
 #include "gfa.h"
 #include "schedule.h"
+#include "widgets.h"
 
-#define VERSION "2.1.0"
+#define VERSION "2.2.0"
 #define PIN_LEDS 16
 #define PIN_RELAY 2
 #define PIN_BUTTON 4
@@ -37,6 +38,11 @@ struct Lock {
   ~Lock() { xSemaphoreGiveRecursive(mtx); }
 };
 
+// Live screens appear in playlists under these ids, next to animations.
+static const char *const WIDGETS[] = {"@clock", "@verse"};
+static bool isWidget(const String &id) { return id.length() && id[0] == '@'; }
+static bool clock24 = false;
+
 struct Meta { String id, name; uint16_t frames; uint32_t size; };
 struct Item { String id; bool secs; uint16_t n; };
 struct Playlist { String id, name; bool shuffle; std::vector<Item> items; };
@@ -51,6 +57,7 @@ static httpd_handle_t httpd;
 
 static std::vector<Meta> anims;
 static std::vector<Playlist> playlists;
+static std::vector<String> cycleSkip;  // playlists and screens left out of "cycle"
 static std::vector<SchedEvent> events;
 static std::vector<Action> actions;
 static String timezone_;
@@ -116,6 +123,11 @@ static const Meta *findAnim(const String &id) {
   return nullptr;
 }
 
+static bool playable(const String &id) {
+  for (auto w : WIDGETS) if (id == w) return true;
+  return findAnim(id) != nullptr;
+}
+
 static void scanAnims() {
   usedBytes = LittleFS.usedBytes();
   totalBytes = LittleFS.totalBytes();
@@ -152,33 +164,83 @@ static Arcade *arcade = nullptr;
 static String arcadeName;
 static int arcadeBest = 0;
 
+static uint32_t showUs = 0;  // a whole frame takes about 7700; much less means it was cut short
+
 static void pushLeds() {
   for (int y = 0; y < 16; y++)
     for (int x = 0; x < 16; x++) {
       const uint8_t *p = rgbFrame + (y * 16 + x) * 3;
       leds[panelIndex(x, y, rotation)] = CRGB(lut[0][p[0]], lut[1][p[1]], lut[2][p[2]]);
     }
-  if (power) FastLED.show();
+  if (!power) return;
+  uint32_t t = micros();
+  FastLED.show();
+  showUs = micros() - t;
 }
 
 static void blank() { memset(rgbFrame, 0, sizeof rgbFrame); pushLeds(); }
 
+static void queuePlaylist(const Playlist &p) {
+  size_t from = queue.size();
+  for (auto &it : p.items) if (playable(it.id)) queue.push_back(it);
+  if (p.shuffle)
+    for (size_t n = queue.size() - from; n > 1; n--) std::swap(queue[from + n - 1], queue[from + esp_random() % n]);
+}
+
+// Every playlist in turn, with the live screens after each one.
+static void queueCycle() {
+  auto wanted = [](const String &id) { return std::find(cycleSkip.begin(), cycleSkip.end(), id) == cycleSkip.end(); };
+  auto addScreens = [&] {
+    if (wanted("@clock")) queue.push_back({"@clock", true, 15});
+    if (wanted("@verse")) queue.push_back({"@verse", false, 1});
+  };
+  for (auto &p : playlists) {
+    size_t before = queue.size();
+    if (wanted(p.id)) queuePlaylist(p);
+    if (queue.size() > before) addScreens();
+  }
+  if (playlists.empty()) for (auto &a : anims) queue.push_back({a.id, true, 15});
+  if (queue.empty() || playlists.empty()) addScreens();
+}
+
 static void buildQueue() {
   queue.clear();
-  bool shuffle = false;
-  for (auto &p : playlists)
-    if (p.id == active) {
-      shuffle = p.shuffle;
-      for (auto &it : p.items) if (findAnim(it.id)) queue.push_back(it);
-    }
+  for (auto &p : playlists) if (p.id == active) queuePlaylist(p);
   if (active == "all") for (auto &a : anims) queue.push_back({a.id, true, 15});
-  if (shuffle)
-    for (size_t i = queue.size(); i > 1; i--) std::swap(queue[i - 1], queue[esp_random() % i]);
+  if (active == "cycle") queueCycle();
   queuePos = 0;
 }
 
+// Draws a live screen. ms is how long it has been up.
+static void drawWidget(const String &id, uint32_t ms, Canvas c) {
+  time_t t = time(nullptr);
+  struct tm tm;
+  localtime_r(&t, &tm);
+  if (id == "@clock") {
+    if (t < 1700000000) drawMessage(c, "...", ms); else drawClock(c, tm, clock24);
+  } else if (id == "@verse") {
+    if (t < 1700000000) drawMessage(c, "...", ms); else drawVerse(c, verseFor(tm), ms);
+  }
+}
+
+static void widgetTick(uint32_t now) {
+  uint32_t up = now - itemStart;
+  if (curId == "@verse") {
+    time_t t = time(nullptr);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    loopsDone = up / (t < 1700000000 ? 5000 : verseMs(verseFor(tm)));
+  } else loopsDone = up / 10000;
+  drawWidget(curId, up, Canvas{rgbFrame});
+  pushLeds();
+  nextAt = now + 50;
+}
+
 static void startAnim(const String &id) {
-  if (!cur.ok || id != curId) {
+  if (isWidget(id)) {
+    cur.close();
+    curId = id;
+  } else if (!cur.ok || id != curId) {
     cur.close();
     curId = "";
     cur.file = LittleFS.open(animPath(id));
@@ -216,12 +278,15 @@ static void setActive(const String &id) {
 
 // Called after animations or playlists change; keeps the current item if possible.
 static void refreshQueue() {
-  bool known = active == "all";
+  bool known = active == "all" || active == "cycle";
   for (auto &p : playlists) known |= p.id == active;
   if (!known) { active = "all"; prefs.putString("active", active); }
+  size_t pos = queuePos;
   buildQueue();
-  if (solo && findAnim(curId)) return;
+  if (solo && playable(curId)) return;
   solo = false;
+  // A screen can be queued several times: prefer the same spot.
+  if (pos < queue.size() && queue[pos].id == curId) { queuePos = pos; return; }
   for (size_t i = 0; i < queue.size(); i++)
     if (queue[i].id == curId) { queuePos = i; return; }
   playQueue();
@@ -275,13 +340,15 @@ static void playerTick() {
   }
   if (!power || live == LIVE_GAME || live == LIVE_FRAME || (int32_t)(now - nextAt) < 0) return;
   Source &s = live == LIVE_DRAFT ? draft : cur;
-  if (!s.ok) { nextAt = now + 500; return; }
+  bool widget = live == LIVE_OFF && isWidget(curId);
+  if (!s.ok && !widget) { nextAt = now + 500; return; }
 
   if (live == LIVE_OFF && !solo && queuePos < queue.size()) {
     Item &it = queue[queuePos];
     bool done = it.secs ? now - itemStart >= it.n * 1000u : loopsDone >= it.n;
     if (done) { step(1); return; }
   }
+  if (widget) return widgetTick(now);
   uint16_t dur = 100;
   if (!s.frame(frameNo, rgbFrame, dur)) { s.close(); curId = ""; nextAt = now + 500; return; }
   pushLeds();
@@ -319,6 +386,8 @@ static bool applyConfig(const char *json, size_t n) {
       pl.items.push_back({i["a"] | "", i["secs"] | true, (uint16_t)constrain(i["n"] | 15, 1, 65000)});
     playlists.push_back(pl);
   }
+  cycleSkip.clear();
+  for (JsonVariant v : d["cycle"]["skip"].as<JsonArray>()) cycleSkip.push_back(v.as<String>());
   events.clear();
   actions.clear();
   for (JsonObject e : d["schedule"].as<JsonArray>()) {
@@ -332,6 +401,7 @@ static bool applyConfig(const char *json, size_t n) {
     for (int i = 0; i < 256; i++) lut[c][i] = lroundf(powf(i / 255.0f, gamma) * 255 * k);
   }
   rotation = (d["rot"] | 0) & 3;
+  clock24 = d["screens"]["h24"] | false;
   String tz = d["tz"] | "UTC0";
   if (tz != timezone_) {
     timezone_ = tz;
@@ -540,6 +610,9 @@ static esp_err_t getState(httpd_req_t *r) {
     d["total"] = totalBytes;
     d["heap"] = ESP.getFreeHeap();
     d["uptime"] = millis() / 1000;
+    static const char *const why[] = {"unknown", "power", "external", "software", "crash", "watchdog", "watchdog", "watchdog", "sleep", "brownout", "sdio"};
+    d["restart"] = why[std::min<int>(esp_reset_reason(), 10)];
+    d["frameUs"] = showUs;
     d["ssid"] = WiFi.SSID();
     d["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String();
     d["rssi"] = WiFi.RSSI();
@@ -558,7 +631,7 @@ static esp_err_t postState(httpd_req_t *r) {
     if (d["active"].is<const char *>()) { endLive(); setActive(d["active"].as<String>()); }
     if (d["play"].is<const char *>()) {
       String id = d["play"].as<String>();
-      if (!findAnim(id)) return fail(r, "404 Not Found", "No such animation");
+      if (!playable(id)) return fail(r, "404 Not Found", "No such animation");
       endLive();
       solo = true;
       startAnim(id);
@@ -733,6 +806,38 @@ static esp_err_t deleteLive(httpd_req_t *r) {
   return sendOk(r);
 }
 
+static esp_err_t sendFrame(httpd_req_t *r, const uint8_t *rgb) {
+  httpd_resp_set_type(r, "application/octet-stream");
+  httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+  return httpd_resp_send(r, (const char *)rgb, 768);
+}
+
+// Current picture of a live screen, for the app's previews.
+static esp_err_t getWidget(httpd_req_t *r) {
+  static uint8_t buf[768];
+  String id = "@" + query(r, "id");
+  if (!playable(id)) return fail(r, "404 Not Found", "No such screen");
+  {
+    Lock l;
+    uint32_t ms = millis() % 1000000;
+    drawWidget(id, ms, Canvas{buf});
+  }
+  return sendFrame(r, buf);
+}
+
+static esp_err_t getVerse(httpd_req_t *r) {
+  JsonDocument d;
+  time_t t = time(nullptr);
+  if (t > 1700000000) {
+    struct tm tm;
+    localtime_r(&t, &tm);
+    Verse v = verseFor(tm);
+    d["ref"] = String(v.ref);
+    d["text"] = v.text;
+  }
+  return sendJson(r, d);
+}
+
 static esp_err_t getGame(httpd_req_t *r) {
   JsonDocument d;
   {
@@ -833,7 +938,7 @@ static esp_err_t notFound(httpd_req_t *r, httpd_err_code_t) {
 static void startHttp() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
   c.stack_size = 10240;
-  c.max_uri_handlers = 20;
+  c.max_uri_handlers = 24;
   c.lru_purge_enable = true;
   c.core_id = 0;
   if (httpd_start(&httpd, &c) != ESP_OK) { Serial.println("Web server failed to start"); return; }
@@ -849,6 +954,8 @@ static void startHttp() {
       {"/api/config", HTTP_POST, postConfig, nullptr},
       {"/api/live", HTTP_POST, postLive, nullptr},
       {"/api/live", HTTP_DELETE, deleteLive, nullptr},
+      {"/api/widget", HTTP_GET, getWidget, nullptr},
+      {"/api/verse", HTTP_GET, getVerse, nullptr},
       {"/api/game", HTTP_GET, getGame, nullptr},
       {"/api/game", HTTP_POST, postGame, nullptr},
       {"/api/game", HTTP_DELETE, deleteLive, nullptr},
@@ -891,15 +998,17 @@ void setup() {
   Serial.println("\nGlowFlow " VERSION);
   mtx = xSemaphoreCreateRecursiveMutex();
 
+  clearOldSettings();
+  prefs.begin("glowflow");
+  // On when plugged in; a restart after an update keeps them as they were.
+  power = !(esp_reset_reason() == ESP_RST_SW && prefs.getBool("off", true));
   pinMode(PIN_RELAY, OUTPUT);
-  digitalWrite(PIN_RELAY, HIGH);
+  digitalWrite(PIN_RELAY, power ? HIGH : LOW);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   ledcSetup(0, 5000, 8);
   ledcAttachPin(PIN_BUTTON_LED, 0);
   ledcWrite(0, 64);
 
-  clearOldSettings();
-  prefs.begin("glowflow");
   brightness = prefs.getUChar("bri", 85);
   active = prefs.getString("active", "all");
 
@@ -907,6 +1016,9 @@ void setup() {
   FastLED.setMaxPowerInVoltsAndMilliamps(5, MAX_MILLIAMPS);
   FastLED.setDither(DISABLE_DITHER);
   FastLED.setBrightness(brightness);
+  // Always send this first frame, even with the lights off. FastLED puts its
+  // interrupt on the core that sends first; if that is not the player's core,
+  // every later frame is cut off after a few LEDs.
   FastLED.clear(true);
 
   if (!LittleFS.begin(true)) Serial.println("Storage failed to mount");
@@ -940,6 +1052,10 @@ void loop() {
     brightnessDirty = false;
     prefs.putUChar("bri", brightness);
   }
-  if (rebootAt && (int32_t)(millis() - rebootAt) > 0) ESP.restart();
+  if (rebootAt && (int32_t)(millis() - rebootAt) > 0) {
+    Lock l;
+    prefs.putBool("off", !power);
+    ESP.restart();
+  }
   delay(5);
 }

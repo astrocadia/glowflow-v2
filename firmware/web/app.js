@@ -60,8 +60,21 @@ function loadAnim(id) {
   loading = p.catch(() => {});
   return p;
 }
-const animName = (id) => anims.find((a) => a.id === id)?.name ?? "Deleted animation";
-const playlistName = (id) => (id === "all" ? "All animations" : config.playlists.find((p) => p.id === id)?.name ?? "Deleted playlist");
+// Live screens are drawn by the lights; the app fetches pictures of them.
+const SCREENS = [{ id: "@clock", name: "Clock" }, { id: "@verse", name: "Verse of the day" }];
+const isScreen = (id) => id.startsWith("@");
+const screenFrames = new Map();
+async function fetchScreens() {
+  const ids = new Set([...document.querySelectorAll("canvas[data-screen]")].map((c) => c.dataset.screen));
+  if (state?.power && isScreen(state.playing)) ids.add(state.playing);
+  for (const id of ids) {
+    try { screenFrames.set(id, { frames: [new Uint8Array(await (await api("GET", "widget?id=" + id.slice(1))).arrayBuffer())], durs: [1000] }); } catch { /* next round */ }
+  }
+}
+(async function loop() { if (!document.hidden) await fetchScreens(); setTimeout(loop, 2000); })();
+const allItems = () => [...SCREENS, ...anims];
+const animName = (id) => allItems().find((a) => a.id === id)?.name ?? "Deleted animation";
+const playlistName = (id) => (id === "all" ? "All animations" : id === "cycle" ? "Cycle everything" : config.playlists.find((p) => p.id === id)?.name ?? "Deleted playlist");
 const plays = (n) => `${n} ${n === 1 ? "frame" : "frames"}`;
 
 function paint(canvas, f) {
@@ -95,6 +108,7 @@ requestAnimationFrame(tick);
 function thumb(id) {
   const c = h("canvas", { width: 16, height: 16 });
   c.setAttribute("aria-hidden", "true");
+  if (isScreen(id)) { c.dataset.screen = id; movies.set(c, () => screenFrames.get(id)); return c; }
   loadAnim(id).catch(() => {});
   movies.set(c, () => cache.get(id));
   return c;
@@ -131,6 +145,7 @@ function drawHeader() {
 let nowId = null;
 movies.set($("now"), () => {
   if (!state?.playing) return null;
+  if (isScreen(state.playing)) return screenFrames.get(state.playing);
   if (nowId !== state.playing) { nowId = state.playing; loadAnim(nowId).catch(() => {}); }
   return cache.get(nowId);
 });
@@ -142,7 +157,7 @@ $("bri").oninput = () => { clearTimeout(briTimer); briTimer = setTimeout(() => c
 // ---- library
 function viewLibrary() {
   const pick = h("select", { "aria-label": "Playlist", onChange: (e) => command({ active: e.target.value }) },
-    h("option", { value: "all" }, "All animations"), config.playlists.map((p) => h("option", { value: p.id }, p.name)));
+    h("option", { value: "cycle" }, "Cycle everything"), h("option", { value: "all" }, "All animations"), config.playlists.map((p) => h("option", { value: p.id }, p.name)));
   pick.value = state.active;
   return [
     h("div", { class: "row head" },
@@ -358,12 +373,19 @@ function viewDraw() {
 // ---- playlists
 const edit = (fn) => safe(async () => { fn(); render(); await saveConfig(); });
 function viewPlaylists() {
+  const skip = config.cycle?.skip ?? [];
+  const include = (id, name) => h("label", {}, h("input", { type: "checkbox", checked: !skip.includes(id),
+    onChange: (e) => edit(() => (config.cycle = { skip: e.target.checked ? skip.filter((x) => x !== id) : [...skip, id] }))() }), " " + name);
   return [
+    h("section", { class: "panel" },
+      h("div", { class: "row head" }, h("h2", {}, "Cycle everything"), btn("Play", () => command({ active: "cycle", power: true }), { className: "main" })),
+      h("p", { class: "dim" }, "Plays each playlist once, showing the screens after each one, then starts over."),
+      h("div", { class: "row", style: "margin-top:12px" }, config.playlists.map((p) => include(p.id, p.name)), SCREENS.map((s) => include(s.id, s.name)))),
     h("div", { class: "row head" }, h("h2", {}, "Playlists"), btn("New playlist", edit(() => config.playlists.push({ id: newId(), name: `Playlist ${config.playlists.length + 1}`, shuffle: false, items: [] })), { className: "main" })),
     config.playlists.length ? null : h("p", { class: "dim" }, "Without a playlist, the lights play every animation for 15 seconds each."),
     config.playlists.map((p) => {
-      const add = h("select", { "aria-label": "Add an animation", onChange: (e) => { const id = e.target.value; if (id) edit(() => p.items.push({ a: id, secs: true, n: 15 }))(); } },
-        h("option", { value: "" }, "Add an animation…"), anims.map((a) => h("option", { value: a.id }, a.name)));
+      const add = h("select", { "aria-label": "Add an animation", onChange: (e) => { const id = e.target.value; if (id) edit(() => p.items.push(id === "@verse" ? { a: id, secs: false, n: 1 } : { a: id, secs: true, n: 15 }))(); } },
+        h("option", { value: "" }, "Add an animation…"), allItems().map((a) => h("option", { value: a.id }, a.name)));
       const swap = (i, j) => edit(() => ([p.items[i], p.items[j]] = [p.items[j], p.items[i]]));
       return h("section", { class: "panel" },
         h("div", { class: "row head" },
@@ -403,9 +425,24 @@ function viewSchedule() {
       h("div", { class: "row days" }, DAYS.map((d, k) => btn(d, edit(() => (e.days ^= 1 << k)), { className: e.days & (1 << k) ? "on" : "", "aria-pressed": !!(e.days & (1 << k)) }))),
       e.on && h("div", { class: "row", style: "margin-top:12px" },
         h("label", {}, "Play ", h("select", { onChange: (ev) => edit(() => (e.pl = ev.target.value))() },
-          [["", "whatever was last playing"], ["all", "All animations"], ...config.playlists.map((p) => [p.id, p.name])].map(([v, n]) => h("option", { value: v, selected: e.pl === v }, n)))),
+          [["", "whatever was last playing"], ["cycle", "Cycle everything"], ["all", "All animations"], ...config.playlists.map((p) => [p.id, p.name])].map(([v, n]) => h("option", { value: v, selected: e.pl === v }, n)))),
         h("label", {}, "Brightness ", h("select", { onChange: (ev) => edit(() => (e.bri = +ev.target.value))() },
           [[0, "unchanged"], [20, "very dim"], [45, "dim"], [85, "normal"], [150, "bright"], [255, "full"]].map(([v, n]) => h("option", { value: v, selected: e.bri === v }, n))))))),
+  ];
+}
+
+// ---- live screens
+const screenCfg = () => (config.screens ??= {});
+function viewScreens() {
+  const s = screenCfg();
+  const panel = (id, name, ...body) => h("section", { class: "panel screen" }, thumb(id), h("div", {}, h("div", { class: "row head" }, h("h2", {}, name), btn("Play", () => command({ play: id, power: true }))), body));
+  const choice = (label, key, options) => h("label", { class: "field" }, label, h("select", { onChange: (e) => edit(() => (screenCfg()[key] = e.target.value === "1"))() }, options.map((o, i) => h("option", { value: i, selected: !!s[key] === !!i }, o))));
+  const verse = h("p", {});
+  getJson("verse").then((v) => verse.replaceChildren(...(v.text ? [v.text, h("br"), h("span", { class: "dim" }, `${v.ref} (King James Version)`)] : ["Waiting for the lights to learn the date."])), () => {});
+  return [
+    h("p", { class: "dim", style: "margin-bottom:16px" }, "Add these to a playlist to mix them with your animations."),
+    panel("@clock", "Clock", choice("Hours", "h24", ["12-hour", "24-hour"])),
+    panel("@verse", "Verse of the day", verse),
   ];
 }
 
@@ -511,7 +548,7 @@ function viewSettings() {
 }
 
 // ---- shell
-const VIEWS = { library: ["Library", viewLibrary], draw: ["Draw", viewDraw], playlists: ["Playlists", viewPlaylists], schedule: ["Schedule", viewSchedule], games: ["Games", viewGames], settings: ["Settings", viewSettings] };
+const VIEWS = { library: ["Library", viewLibrary], draw: ["Draw", viewDraw], playlists: ["Playlists", viewPlaylists], schedule: ["Schedule", viewSchedule], screens: ["Screens", viewScreens], games: ["Games", viewGames], settings: ["Settings", viewSettings] };
 function go(t) { releaseAll(); if (t !== "games") player = 0; if (tab === "draw" && t !== "draw") { stopLive(); playing = false; } tab = t; render(); }
 function render() {
   $("tabs").replaceChildren(...Object.entries(VIEWS).map(([k, [n]]) => h("button", { type: "button", "aria-current": k === tab ? "page" : "false", onClick: () => go(k) }, n)));

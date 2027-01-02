@@ -41,6 +41,12 @@ inline Glyph glyph(char ch) {
     case ':': return {1, 001010};
     case '.': return {1, 000001};
     case '*': return {2, 033000};
+    case ',': return {2, 000012};
+    case ';': return {2, 001012};
+    case '\'': return {1, 011000};
+    case '!': return {1, 011101};
+    case '(': return {2, 012221};
+    case ')': return {2, 021112};
     case '-': return {3, 000700};
     case '/': return {3, 011244};
     case '+': return {3, 002720};

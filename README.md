@@ -7,6 +7,9 @@ Open http://glowflow.local. If the board can't join WiFi for 45 seconds after po
 ## Games
 Snake, Blocks, Breakout and two-player Pong run on the board, with a phone as the controller: open the Games tab. Arrow keys work on a computer.
 
+## Screens
+A clock and a verse of the day (King James Version, stored on the board; `tools/verses.py` regenerates the list). Add them to playlists, or use Cycle everything to play every playlist with the screens in between.
+
 ## Pins
 LED data 16, power relay 2, button 4 (to ground), button LED 13. LED current is capped at 7 A (`MAX_MILLIAMPS` in `firmware/src/main.cpp`).
 
@@ -19,6 +22,7 @@ The web app in `firmware/web` is inlined into the firmware. After the first flas
     .venv/bin/pip install pillow && .venv/bin/python test/mkgif.py && node --test test/core.test.js
     clang++ -std=c++17 -o test/tmp/host test/host.cpp && test/tmp/host
     clang++ -std=c++17 -o test/tmp/games test/games.cpp && test/tmp/games
+    clang++ -std=c++17 -o test/tmp/widgets test/widgets.cpp && test/tmp/widgets
     HOST=<board-ip> node --test test/device.test.js      # needs the board
 `node test/starters.js <host>` loads the sample animations and a "Pixel art" playlist.
 
