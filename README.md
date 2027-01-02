@@ -11,7 +11,7 @@ Snake, Blocks, Breakout and two-player Pong run on the board, with a phone as th
 A clock and a verse of the day (King James Version, stored on the board; `tools/verses.py` regenerates the list). Add them to playlists, or use Cycle everything to play every playlist with the screens in between.
 
 ## Pins
-LED data 16, power relay 2, button 4 (to ground), button LED 13. LED current is capped at 7 A (`MAX_MILLIAMPS` in `firmware/src/main.cpp`).
+LED data 16, power relay 2, button 4 (to ground), button LED 13. Estimated LED current is capped at 5.5 A; set it to about half of your supply's rating in Settings.
 
 ## Build
     python3 -m venv .venv && .venv/bin/pip install platformio

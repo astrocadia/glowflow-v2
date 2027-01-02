@@ -75,6 +75,14 @@ test("live screens render and play", async () => {
   const seen = new Set(); for (let i = 0; i < 35; i++) { seen.add((await json("GET", "state")).playing); await sleep(100); }
   assert.deepEqual([...seen].sort(), ["@clock", "@verse", B].sort());
 });
+test("current limit dims bright pictures", async () => {
+  await json("POST", "state", { power: true });
+  const white = async (maxMa) => { await json("POST", "config", { ...c0, maxMa }); await json("POST", "live", GF.blank().fill(255)); await json("POST", "state", { bri: 60 }); return json("GET", "state"); };
+  const low = await white(500), mid = await white(1000), off = await white(15000);
+  console.log("estimated mA", low.ma, mid.ma, off.ma);
+  assert.ok(low.limited && low.ma > 300 && low.ma <= 500); assert.ok(mid.limited && mid.ma > 800 && mid.ma <= 1000); assert.ok(!off.limited && off.ma > 2000);
+  await json("DELETE", "live"); await json("POST", "state", { bri: s0.bri });
+});
 test("whole frames reach the panel", async () => {
   await json("POST", "state", { power: true }); await sleep(500);
   for (let i = 0; i < 5; i++) { const us = (await json("GET", "state")).frameUs; assert.ok(us > 7000, "frame cut short: " + us + " us"); await sleep(200); }

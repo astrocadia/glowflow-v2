@@ -24,7 +24,7 @@
 #define PIN_RELAY 2
 #define PIN_BUTTON 4
 #define PIN_BUTTON_LED 13
-#define MAX_MILLIAMPS 7000  // 10 A supply, minus headroom
+#define DEFAULT_MILLIAMPS 5500  // LED current limit until one is chosen in Settings
 #define HOSTNAME "glowflow"
 
 extern const uint8_t pageStart[] asm("_binary_web_dist_index_html_gz_start");
@@ -51,6 +51,7 @@ struct Action { bool on; String playlist; int bri; };
 static CRGB leds[256];
 static uint8_t lut[3][256];
 static uint8_t rotation = 0;
+static uint32_t maxMilliamps = DEFAULT_MILLIAMPS;
 static Preferences prefs;
 static DNSServer dns;
 static httpd_handle_t httpd;
@@ -401,6 +402,8 @@ static bool applyConfig(const char *json, size_t n) {
     for (int i = 0; i < 256; i++) lut[c][i] = lroundf(powf(i / 255.0f, gamma) * 255 * k);
   }
   rotation = (d["rot"] | 0) & 3;
+  maxMilliamps = constrain(d["maxMa"] | DEFAULT_MILLIAMPS, 500, 15000);
+  FastLED.setMaxPowerInVoltsAndMilliamps(5, maxMilliamps);
   clock24 = d["screens"]["h24"] | false;
   String tz = d["tz"] | "UTC0";
   if (tz != timezone_) {
@@ -613,6 +616,10 @@ static esp_err_t getState(httpd_req_t *r) {
     static const char *const why[] = {"unknown", "power", "external", "software", "crash", "watchdog", "watchdog", "watchdog", "sleep", "brownout", "sdio"};
     d["restart"] = why[std::min<int>(esp_reset_reason(), 10)];
     d["frameUs"] = showUs;
+    // FastLED's estimate for the current picture, after the limit.
+    uint8_t shown = calculate_max_brightness_for_power_mW(leds, 256, brightness, maxMilliamps * 5);
+    d["ma"] = power ? calculate_unscaled_power_mW(leds, 256) * shown / 256 / 5 : 0;
+    d["limited"] = power && shown < brightness;
     d["ssid"] = WiFi.SSID();
     d["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String();
     d["rssi"] = WiFi.RSSI();
@@ -1013,7 +1020,6 @@ void setup() {
   active = prefs.getString("active", "all");
 
   FastLED.addLeds<NEOPIXEL, PIN_LEDS>(leds, 256);
-  FastLED.setMaxPowerInVoltsAndMilliamps(5, MAX_MILLIAMPS);
   FastLED.setDither(DISABLE_DITHER);
   FastLED.setBrightness(brightness);
   // Always send this first frame, even with the lights off. FastLED puts its
